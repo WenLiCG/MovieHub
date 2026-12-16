@@ -1,0 +1,24 @@
+name: cinema
+
+services:
+  openlist:
+    extends: {file: compose.services.yaml, service: openlist}
+
+  prowlarr:
+    extends: {file: compose.services.yaml, service: prowlarr}
+
+  sonarr:
+    extends: {file: compose.services.yaml, service: sonarr}
+
+  uploader:
+    extends: {file: compose.services.yaml, service: uploader}
+
+  portal:
+    extends: {file: compose.services.yaml, service: portal}
+    environment:
+      CINEMA_ROLE: worker
+      CINEMA_EMBY_URL: ${CINEMA_EMBY_URL:?Run install.sh install worker first}
+    depends_on: [openlist, prowlarr, sonarr, qbittorrent]
+
+  qbittorrent:
+    extends: {file: compose.services.yaml, service: qbittorrent}

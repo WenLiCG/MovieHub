@@ -1,0 +1,12 @@
+name: cinema
+
+services:
+  emby:
+    extends: {file: compose.services.yaml, service: emby}
+    ports:
+      - "${CINEMA_EMBY_BIND:-127.0.0.1}:8096:8096"
+
+  openlist:
+    extends: {file: compose.services.yaml, service: openlist}
+    volumes:
+      - ./state/library:/library

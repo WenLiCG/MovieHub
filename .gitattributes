@@ -1,0 +1,12 @@
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+# Unified diff context adds a space before tabs and on otherwise empty lines.
+*.patch text eol=lf whitespace=-space-before-tab,-blank-at-eol
+Dockerfile text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.service text eol=lf
+*.timer text eol=lf
+
+*.cmd text eol=crlf

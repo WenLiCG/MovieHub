@@ -1,0 +1,108 @@
+(cinema_admin) {
+    request_header -X-Cinema-Native*
+    forward_auth portal:8098 {
+        uri /authorize/{args[0]}
+        header_up Cookie "cinema={http.request.cookie.cinema}"
+        header_up -Authorization
+        copy_headers {args[1:]}
+    }
+}
+
+(arr_initialize) {
+    reverse_proxy portal:8098 {
+        rewrite /initialize/{args[0]}
+        header_up Cookie "cinema={http.request.cookie.cinema}"
+        header_up -Authorization
+        header_up -X-Cinema-Native*
+    }
+}
+
+(arr_session) {
+    header_up -Authorization
+    header_down -Set-Cookie
+    header_down Location ^http://(.*)$ https://$1
+}
+
+(without_portal_cookie) {
+    header_up Cookie "(?:^|(;)\s*)(?:cinema=[^;]*(?:;\s*|$))+" "$1"
+}
+
+{$MOVIE_DOMAIN} {
+    encode zstd gzip
+    header {
+        Referrer-Policy "no-referrer"
+        # HTTPS-only site; no includeSubDomains or preload so other hosts on the domain are unaffected.
+        Strict-Transport-Security "max-age=31536000"
+    }
+    redir /search /search/ 308
+    redir /discover /discover/ 308
+    redir /sonarr /sonarr/ 308
+    redir /qb /qb/ 308
+    redir /openlist /openlist/ 308
+    @browserHome {
+        method GET
+        path /
+        header Accept *text/html*
+    }
+    handle @browserHome {
+        rewrite * /discover/api/landing
+        reverse_proxy portal:8097
+    }
+    handle /discover/* {
+        reverse_proxy portal:8097
+    }
+    handle /search/initialize.json {
+        import arr_initialize prowlarr
+    }
+    handle /sonarr/initialize.json {
+        import arr_initialize sonarr
+    }
+    handle /search/* {
+        import cinema_admin prowlarr X-Cinema-Native>Cookie X-Cinema-Native-Api>X-Api-Key
+        reverse_proxy prowlarr:9696 {
+            import arr_session
+        }
+    }
+    handle /sonarr/* {
+        import cinema_admin sonarr X-Cinema-Native>Cookie X-Cinema-Native-Api>X-Api-Key
+        reverse_proxy sonarr:8989 {
+            import arr_session
+        }
+    }
+    handle /openlist/* {
+        import cinema_admin openlist X-Cinema-Native>Authorization
+        reverse_proxy openlist:5244 {
+            header_up -Cookie
+            header_down -Set-Cookie
+        }
+    }
+    handle_path /qb/* {
+        import cinema_admin qb X-Cinema-Native>Cookie
+        reverse_proxy qbittorrent:8080 {
+            header_up -Authorization
+            header_down -Set-Cookie
+        }
+    }
+    @embyWebLogin {
+        method POST
+        path /emby/Users/AuthenticateByName /Users/AuthenticateByName
+        header Sec-Fetch-Site same-origin
+    }
+    handle @embyWebLogin {
+        rewrite * /discover/api/emby-web-login
+        reverse_proxy portal:8097
+    }
+    # Management stays on the SSH-tunnelled port, including the relay's web UI.
+    @management {
+        path /ge2o /ge2o/*
+        not path /ge2o/custom.js /ge2o/custom.css
+    }
+    respond @management "Not found" 404
+    handle {
+        header X-Frame-Options "SAMEORIGIN"
+        reverse_proxy relay:8095 {
+            import without_portal_cookie
+        }
+    }
+}
+

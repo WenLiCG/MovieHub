@@ -1,0 +1,292 @@
+--- a/internal/service/openlist/api.go
++++ b/internal/service/openlist/api.go
+@@ -6,6 +6,7 @@
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"os"
+ 	"reflect"
+ 	"strings"
+ 	"time"
+@@ -154,8 +155,17 @@
+ 
+ // Fetch 请求 openlist api, 响应封装在 v 指针指向的结构中
+ func Fetch(uri, method string, header http.Header, body map[string]any, v any, closeConn bool) error {
++	if config.C == nil || config.C.Openlist == nil {
++		return fmt.Errorf("openlist is not configured")
++	}
+ 	host := config.C.Openlist.Host
+ 	token := config.C.Openlist.Token
++	// The portal rotates this private file without restarting playback sessions.
++	if data, err := os.ReadFile("/app/cinema-config/openlist-token"); err == nil {
++		token = strings.TrimSpace(string(data))
++	} else if !os.IsNotExist(err) {
++		return fmt.Errorf("cannot read managed OpenList token")
++	}
+ 	if strs.AnyEmpty(host, token) {
+ 		return fmt.Errorf("openlist.host 或 openlist.token 配置为空")
+ 	}
+--- /dev/null
++++ b/internal/service/openlist/managed_token_test.go
+@@ -0,0 +1,19 @@
++package openlist
++
++import (
++    "testing"
++    "github.com/AmbitiousJun/go-emby2openlist/v2/internal/config"
++)
++
++func TestStrictFetchRejectsMissingConfig(t *testing.T) {
++    original := config.C
++    defer func() { config.C = original }()
++    config.C = nil
++    if err := Fetch("/api/fs/list", "POST", nil, nil, nil, false); err == nil {
++        t.Fatal("missing configuration must return an error")
++    }
++    config.C = &config.Config{}
++    if err := Fetch("/api/fs/list", "POST", nil, nil, nil, false); err == nil {
++        t.Fatal("missing OpenList configuration must return an error")
++    }
++}
+diff --git a/internal/service/openlist/localtree/synchronizer.go b/internal/service/openlist/localtree/synchronizer.go
+index 4e7a023..056dc01 100644
+--- a/internal/service/openlist/localtree/synchronizer.go
++++ b/internal/service/openlist/localtree/synchronizer.go
+@@ -21,6 +21,7 @@ import (
+ 
+ // Synchronizer 同步远程 openlist 信息为本地磁盘目录树
+ type Synchronizer struct {
++	scanConfig config.LocalTreeGen
+ 	// snapshot 同步过程中, 实时维护快照信息
+ 	snapshot Snapshot
+ 
+@@ -72,7 +73,17 @@ func (s *Synchronizer) Sync(prefix string, apiRefreshFlag bool) (total, added, d
+ 		return 0, 0, 0, fmt.Errorf("当前正在执行同步任务")
+ 	}
+ 	defer s.Unlock()
++	defer func() { s.snapshot = nil }()
+ 	s.apiRefreshFlag = apiRefreshFlag
++	s.scanConfig = *config.C.Openlist.LocalTreeGen
++	prefixes, err := cinemaScanPrefixes("/app/cinema-config/cinema-mounts.json", s.scanConfig.ScanPrefixes)
++	if err != nil {
++		return 0, 0, 0, fmt.Errorf("cannot load cinema scan paths: %w", err)
++	}
++	if len(prefixes) == 0 {
++		return 0, 0, 0, nil // Fresh install: wait for the first verified mount.
++	}
++	s.scanConfig.ScanPrefixes = prefixes
+ 
+ 	if err := s.InitSnapshot(prefix); err != nil {
+ 		return 0, 0, 0, fmt.Errorf("初始化快照异常: %w", err)
+@@ -85,41 +96,37 @@ func (s *Synchronizer) Sync(prefix string, apiRefreshFlag bool) (total, added, d
+ 	s.threadsSem = make(chan struct{}, config.C.Openlist.LocalTreeGen.Threads)
+ 	s.hasScanFinish, s.hasScanTotal = 0, 0
+ 
+-	// 每隔固定时间输出一下当前的同步进度
+-	ticker := time.NewTicker(time.Second * 10)
+-	defer ticker.Stop()
+-	go func() {
+-		for range ticker.C {
+-			var percent float64
+-			if s.hasScanTotal > 0 {
+-				percent = float64(s.hasScanFinish) / float64(s.hasScanTotal)
+-			}
+-			logf(colors.Purple, "预估同步进度 (已扫描/已发现任务数) => %d/%d (%.2f%%)", s.hasScanFinish, s.hasScanTotal, percent*100)
++	// Count the root producer too. Even a successful empty page must close
++	// the queue, and large roots must be consumed while paging is in progress.
++	s.activeTaskCount = 1
++	s.eg.Go(func() error {
++		defer s.finishTask()
++		if err := s.walkDir2SyncTasks(prefix); err != nil {
++			return fmt.Errorf("获取 openlist 根目录异常: %w", err)
+ 		}
+-	}()
+-
+-	// 读取根目录放置到任务通道中
+-	s.activeTaskCount = 0
+-	if err := s.walkDir2SyncTasks(prefix); err != nil {
+-		return 0, 0, 0, fmt.Errorf("获取 openlist 根目录异常: %w", err)
+-	}
+-
+-	// 执行同步任务
+-	go s.handleSyncTasks(okTaskChan)
+-
+-	// 更新快照和目录树
++		return nil
++	})
++	current := NewSnapshot()
+ 	s.eg.Go(func() error {
+-		s.updateLocalTree(okTaskChan, &total, &added, &deleted)
++		s.updateLocalTree(okTaskChan, current, &total, &added)
+ 		return nil
+ 	})
+-
+-	// 等待任务完成
++	s.handleSyncTasks(okTaskChan)
+ 	if err := s.eg.Wait(); err != nil {
+ 		return 0, 0, 0, fmt.Errorf("同步异常: %w", err)
+ 	}
++	if s.hasScanTotal != 0 {
++		s.removeExpired(current, &deleted)
++	}
+ 	return
+ }
+ 
++func (s *Synchronizer) finishTask() {
++	if atomic.AddInt32(&s.activeTaskCount, -1) == 0 {
++		close(s.toSyncTasks)
++	}
++}
++
+ // InitSnapshot 扫描本地磁盘 初始化快照
+ func (s *Synchronizer) InitSnapshot(prefix string) error {
+ 	ss := NewSnapshot()
+@@ -205,9 +212,12 @@ func (s *Synchronizer) walkDir2SyncTasks(prefix string) error {
+ 		for i, info := range page.Content {
+ 			taskList[i] = FsGetTask(prefix, info)
+ 		}
+-		s.toSyncTasks <- taskList
++		if err := s.ctx.Err(); err != nil {
++			return err
++		}
+ 		atomic.AddInt32(&s.activeTaskCount, 1)
+ 		atomic.AddInt64(&s.hasScanTotal, int64(len(taskList)))
++		s.toSyncTasks <- taskList
+ 
+ 		err = trys.Try(func() (innerErr error) {
+ 			page, innerErr = walker.Next()
+@@ -292,7 +302,7 @@ func (s *Synchronizer) handleSyncTasks(okTaskChan chan<- FileTask) {
+ 			default:
+ 				// 根据用户配置忽略特定文件和目录
+ 				cfg := config.C.Openlist.LocalTreeGen
+-				if !cfg.IsValidPrefix(task.Path) {
++				if !s.scanConfig.IsValidPrefix(task.Path) {
+ 					continue
+ 				}
+ 				if !task.IsDir && !cfg.IsAllowed(task.Container) {
+@@ -311,7 +321,11 @@ func (s *Synchronizer) handleSyncTasks(okTaskChan chan<- FileTask) {
+ 				}
+ 
+ 				// 当前任务写入 okTaskChan
+-				okTaskChan <- task
++				select {
++				case okTaskChan <- task:
++				case <-s.ctx.Done():
++					return s.ctx.Err()
++				}
+ 
+ 				// 更新同步进度
+ 				atomic.AddInt64(&s.hasScanFinish, 1)
+@@ -320,45 +334,36 @@ func (s *Synchronizer) handleSyncTasks(okTaskChan chan<- FileTask) {
+ 		return nil
+ 	}
+ 
+-	// BFS
+-	for tasks := range s.toSyncTasks {
+-		s.eg.Go(func() error {
+-			// 获取线程信号量
+-			select {
+-			case s.threadsSem <- struct{}{}:
+-			case <-s.ctx.Done():
+-				return s.ctx.Err()
++	// Progress belongs to this dispatcher. No goroutine survives the scan.
++	ticker := time.NewTicker(10 * time.Second)
++	defer ticker.Stop()
++	defer close(okTaskChan)
++	for {
++		select {
++		case <-ticker.C:
++			done, total := atomic.LoadInt64(&s.hasScanFinish), atomic.LoadInt64(&s.hasScanTotal)
++			if total > 0 {
++				logf(colors.Purple, "预估同步进度 (已扫描/已发现任务数) => %d/%d (%.2f%%)", done, total, float64(done)*100/float64(total))
+ 			}
+-
+-			// 释放线程
+-			defer func() { <-s.threadsSem }()
+-
+-			// 更新活跃任务数
+-			defer func() {
+-				if atomic.AddInt32(&s.activeTaskCount, -1) == 0 {
+-					close(s.toSyncTasks)
++		case tasks, ok := <-s.toSyncTasks:
++			if !ok {
++				return
++			}
++			s.eg.Go(func() error {
++				defer s.finishTask() // Also retire tasks cancelled while waiting for a worker.
++				select {
++				case s.threadsSem <- struct{}{}:
++				case <-s.ctx.Done():
++					return s.ctx.Err()
+ 				}
+-			}()
+-
+-			return handleTasks(tasks)
+-		})
++				defer func() { <-s.threadsSem }()
++				return handleTasks(tasks)
++			})
++		}
+ 	}
+-
+-	close(okTaskChan)
+ }
+ 
+-// updateLocalTree 监听 okTaskChan 生成新快照, 并移除本地磁盘中的过期文件, 同时统计变更数
+-func (s *Synchronizer) updateLocalTree(okTaskChan <-chan FileTask, total, added, deleted *int) {
+-	if okTaskChan == nil ||
+-		added == nil ||
+-		deleted == nil ||
+-		s.ctx == nil ||
+-		s.snapshot == nil {
+-		return
+-	}
+-	current := NewSnapshot()
+-	*added, *deleted, *total = 0, 0, 0
+-
++func (s *Synchronizer) updateLocalTree(okTaskChan <-chan FileTask, current Snapshot, total, added *int) {
+ 	// 循环处理任务
+ 	chanOpen := true
+ 	for chanOpen {
+@@ -380,6 +385,10 @@ func (s *Synchronizer) updateLocalTree(okTaskChan <-chan FileTask, total, added,
+ 		}
+ 	}
+ 
++}
++
++// Only a complete, nonempty scan can retire existing index entries.
++func (s *Synchronizer) removeExpired(current Snapshot, deleted *int) {
+ 	toDelete := make([]string, 0, 1<<6)
+ 
+ 	// 统计并删除本地过期文件
+@@ -406,5 +415,4 @@ func (s *Synchronizer) updateLocalTree(okTaskChan <-chan FileTask, total, added,
+ 		*deleted++
+ 	}
+ 
+-	s.snapshot = nil
+ }
+diff --git a/internal/service/openlist/localtree/api.go b/internal/service/openlist/localtree/api.go
+index df74ee4..0efcdc2 100644
+--- a/internal/service/openlist/localtree/api.go
++++ b/internal/service/openlist/localtree/api.go
+@@ -58,7 +58,7 @@ func UpdateManually(c *gin.Context) {
+ 	}
+ 
+ 	// 执行同步
+-	errChan := make(chan error)
++	errChan := make(chan error, 1) // The request may time out before the scan finishes.
+ 	go func() {
+ 		err := doSync(synchronizer, reqData.Prefix, reqData.Refresh)
+ 		errChan <- err
+--- a/internal/config/openlist.go
++++ b/internal/config/openlist.go
+@@ -186,7 +186,8 @@
+ // IsValidPrefix 判断一个 openlist 路径是否在扫描前缀的范围中
+ func (ltg *LocalTreeGen) IsValidPrefix(path string) bool {
+ 	for _, prefix := range ltg.ScanPrefixes {
+-		if strings.HasPrefix(path, prefix) || strings.HasPrefix(prefix, path) {
++		prefix = strings.TrimSuffix(prefix, "/")
++		if path == prefix || strings.HasPrefix(path, prefix+"/") || strings.HasPrefix(prefix, strings.TrimSuffix(path, "/")+"/") {
+ 			return true
+ 		}
+ 	}

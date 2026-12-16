@@ -1,0 +1,9 @@
+[Unit]
+Description=Check published movies and TV in %f
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=10min
+
+[Install]
+WantedBy=timers.target

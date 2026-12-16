@@ -1,0 +1,67 @@
+name: Regression
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, MIT
+        with:
+          persist-credentials: false
+      - name: Check Python and JavaScript
+        run: |
+          python3 -m unittest discover -s tests -p 'test_*.py'
+          node --test tests/*.test.cjs
+          for script in install.sh scripts/*.sh; do bash -n "$script"; done
+      - name: Exercise desktop and mobile flows in Chrome
+        run: |
+          npm install --prefix "$RUNNER_TEMP/cinema-browser" --ignore-scripts --no-audit --no-fund playwright@1.65.1
+          export NODE_PATH="$RUNNER_TEMP/cinema-browser/node_modules"
+          node tests/check_ui.cjs
+          node tests/independent-ui-flows.cjs
+      - name: Verify and test the installer payload
+        run: |
+          python3 scripts/build_all_in_one.py --output "$RUNNER_TEMP/cinema.sh"
+          python3 scripts/build_all_in_one.py --quick --output "$RUNNER_TEMP/cinema-quick-install.sh"
+          (cd "$RUNNER_TEMP" && sha256sum -c cinema.sh.sha256 cinema-quick-install.sh.sha256)
+          bash "$RUNNER_TEMP/cinema-quick-install.sh" --help
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import base64
+          import hashlib
+          from pathlib import Path
+          import sys
+          from scripts.build_all_in_one import extract_payload
+
+          work = Path(sys.argv[1])
+          data = base64.b64decode((work/'cinema.sh').read_bytes().split(b'\n__CINEMA_PAYLOAD__\n', 1)[1])
+          quick = base64.b64decode((work/'cinema-quick-install.sh').read_bytes().split(b'\n__CINEMA_PAYLOAD__\n', 1)[1])
+          assert data == quick, 'Installers must contain the same verified source files'
+          extract_payload(data, work/'cinema', hashlib.sha256(data).hexdigest())
+          PY
+          cd "$RUNNER_TEMP/cinema"
+          python3 -m unittest discover -s tests -p 'test_*.py'
+      - name: Validate Compose and start the packaged services
+        env:
+          MOVIE_DOMAIN: cinema.example.invalid
+        run: |
+          cd "$RUNNER_TEMP/cinema"
+          docker compose --profile '*' config --quiet
+          test "$(docker compose -f compose.playback.yaml --profile '*' config --services | sort | xargs)" = "emby openlist"
+          test "$(CINEMA_EMBY_URL=https://cinema.example.invalid docker compose -f compose.worker.yaml --profile '*' config --services | sort | xargs)" = "openlist portal prowlarr qbittorrent sonarr uploader"
+          docker compose --profile connected build relay portal uploader
+          python3 -c "from pathlib import Path; from configure import prepare; prepare(Path.cwd(), 'cinema.example.invalid')"
+          sudo chown -R 1000:1000 state media
+          docker compose up --no-deps -d portal uploader
+          curl -fsS --max-time 3 --retry 10 --retry-delay 1 --retry-all-errors http://127.0.0.1:8097/discover/ -o /dev/null
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8097/discover/api/session)" = 401
+          timeout 20 bash -c 'until docker compose logs uploader | grep -F waiting_for_setup; do sleep 1; done'
+          if report=$(docker compose exec -T portal python -m portal.verify_setup); then
+            echo 'Fresh installation unexpectedly passed setup verification'
+            exit 1
+          fi
+          grep -F '配置下载器与追剧' <<< "$report"
+          docker compose --profile public run --rm --no-deps gateway caddy validate --config /etc/caddy/Caddyfile

@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the OpenList playback index in %f
+After=docker.service
+
+[Service]
+Type=oneshot
+User=1000
+WorkingDirectory=%f
+ExecStart=/usr/bin/python3 -B -m scripts.playback_setup --scan
+NoNewPrivileges=yes
+ProtectSystem=strict

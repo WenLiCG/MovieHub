@@ -1,0 +1,80 @@
+name: cinema
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  gateway:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    profiles: [public]
+    restart: unless-stopped
+    environment:
+      MOVIE_DOMAIN: ${MOVIE_DOMAIN:?Run python3 configure.py first}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./gateway/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./state/caddy/data:/data
+      - ./state/caddy/config:/config
+    depends_on: [relay, portal, prowlarr, sonarr, qbittorrent, openlist]
+    logging: *logging
+
+  relay:
+    profiles: [connected, public]
+    build:
+      context: ./relay
+    image: cinema-relay:9b049b8-strict7
+    restart: unless-stopped
+    user: "1000:1000"
+    # Internet-facing parser: no Linux capabilities or setuid escalation (writes stay in its volumes).
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:8095:8095"
+    volumes:
+      - ./state/relay/config.yml:/app/config.yml:ro
+      - ./state/relay-token:/app/cinema-config:ro
+      - ./state/library:/app/openlist-local-tree
+      - ./state/relay/lib:/app/lib
+      - ./relay/custom-js:/app/custom-js:ro
+      - ./relay/custom-css:/app/custom-css:ro
+    depends_on: [emby, openlist]
+    # Upstream emits session tokens and signed URLs in diagnostic messages.
+    logging:
+      driver: none
+
+  emby:
+    extends: {file: compose.services.yaml, service: emby}
+    ports:
+      - "127.0.0.1:8096:8096"
+
+  openlist:
+    extends: {file: compose.services.yaml, service: openlist}
+    environment:
+      SITE_URL: https://${MOVIE_DOMAIN:?Run python3 configure.py first}/openlist
+
+  prowlarr:
+    extends: {file: compose.services.yaml, service: prowlarr}
+
+  sonarr:
+    extends: {file: compose.services.yaml, service: sonarr}
+
+  uploader:
+    extends: {file: compose.services.yaml, service: uploader}
+    volumes:
+      - ./state/library:/library
+
+  portal:
+    extends: {file: compose.services.yaml, service: portal}
+    volumes:
+      - ./state/relay-token:/state/relay-token
+      - ./state/library:/library
+      - ./state/relay/lib/playback:/playback:ro
+    depends_on: [emby, openlist, prowlarr, sonarr, qbittorrent]
+
+  qbittorrent:
+    extends: {file: compose.services.yaml, service: qbittorrent}
