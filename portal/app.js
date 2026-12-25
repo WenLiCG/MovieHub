@@ -382,28 +382,29 @@ function invalidateResults(){
 $('query').addEventListener('input',invalidateResults);
 $('query').addEventListener('compositionstart',()=>{composing=true;$('results').inert=true;});
 $('query').addEventListener('compositionend',()=>{composing=false;$('results').inert=false;invalidateResults();});
-async function search() {
+async function search(button = $('search-form').querySelector('button')) {
   const query = $('query').value.trim();
   if (!query) { resetSearch(); $('query').focus(); return; }
   const generation=++searchGeneration;
-  submittedQuery=query; items=[];
-  const origin=recommendationOrigin;
-  $('search-tools').hidden=false;
-  $('back-recommendations').hidden=!origin;
-  $('toggle-filters').hidden=true;
-  $('toggle-filters').setAttribute('aria-expanded','false');
-  $('filters').classList.remove('expanded');
-  $('tv-download-note').hidden=true;
-  kind=document.querySelector('[name=kind]:checked').value;
-  const requestedKind=kind;
-  const spinner=node('span',undefined,'spinner inline-spinner');spinner.setAttribute('aria-hidden','true');
-  $('result-count').replaceChildren(spinner,'正在搜索各站点，可能需要几十秒…'); $('results').replaceChildren();
-  $('filters').hidden=true; $('search-warning').hidden=true; $('welcome').hidden=true; $('search').classList.add('has-results');
-  if(origin) {
-    $('result-count').focus({preventScroll:true});
-    window.scrollTo(0,0);
-  }
+  button.disabled=true;
   try {
+    submittedQuery=query; items=[];
+    const origin=recommendationOrigin;
+    $('search-tools').hidden=false;
+    $('back-recommendations').hidden=!origin;
+    $('toggle-filters').hidden=true;
+    $('toggle-filters').setAttribute('aria-expanded','false');
+    $('filters').classList.remove('expanded');
+    $('tv-download-note').hidden=true;
+    kind=document.querySelector('[name=kind]:checked').value;
+    const requestedKind=kind;
+    const spinner=node('span',undefined,'spinner inline-spinner');spinner.setAttribute('aria-hidden','true');
+    $('result-count').replaceChildren(spinner,'正在搜索各站点，可能需要几十秒…'); $('results').replaceChildren();
+    $('filters').hidden=true; $('search-warning').hidden=true; $('welcome').hidden=true; $('search').classList.add('has-results');
+    if(origin) {
+      $('result-count').focus({preventScroll:true});
+      window.scrollTo(0,0);
+    }
     const result=await api('search?'+new URLSearchParams({q:query,kind:requestedKind}));
     if(generation!==searchGeneration)return;
     items=result.items; searchWarnings=[...(result.warnings||[])];
@@ -414,12 +415,18 @@ async function search() {
     $('site').replaceChildren(new Option('全部站点',''),...[...new Set(items.map(v=>v.site).filter(Boolean))].map(v=>new Option(v,v)));
     $('filters').hidden=$('toggle-filters').hidden=!items.length;
     render();
-  } catch(e) { if(generation===searchGeneration){$('result-count').textContent='搜索未完成，请检查站点连接后重试。';throw e;} }
+  } catch(e) {
+    if(generation!==searchGeneration)return;
+    $('result-count').textContent='搜索未完成，请检查站点连接后重试。';
+    notice(e.message, true);
+  } finally {
+    if(generation===searchGeneration)button.disabled=false;
+  }
 }
-$('search-form').onsubmit=event=>{event.preventDefault();action(event.submitter||$('search-form').querySelector('button'),search);};
+$('search-form').onsubmit=event=>{event.preventDefault();search(event.submitter || undefined);};
 document.querySelectorAll('[name=kind]').forEach(input=>input.onchange=()=>{
   orderRecommendations();
-  if($('query').value.trim() && !composing)action($('search-form').querySelector('button'),search);
+  if($('query').value.trim() && !composing)search();
 });
 function versionSummary(fields) { return Object.entries(fields || {}).filter(([,v])=>v).map(([k,v])=>`${versionLabels[k]}：${v}`).join(' · '); }
 function currentVersionFields() {
